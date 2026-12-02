@@ -38,6 +38,15 @@ Actions 里三个入口：
 本仓库的脚本、不叠 `configs/*.config`，`.config` 与 LAN 覆盖都是现场生成的 ——
 定位「上游的问题还是我们的问题」时也用它们。
 
+**版本标识**：两条线每次构建都现场读取内核版本与代理版本（不写死），三处可见——
+① Actions 运行摘要的「固件版本 / 产物」表；
+② 产物名 `firmware-<代理>-<内核>-<代理版本>-<构建号>`，例如
+`firmware-honk-6.18.60-2026.11.30-r1-21`；
+③ 刷机后固件内 `/etc/qh-version`（SSH 登录 banner 尾部也有一行摘要）。
+内核 = `target/linux/<target>/Makefile` 的 `KERNEL_PATCHVER` + `target/linux/generic/kernel-<ver>`
+的 `LINUX_VERSION-<ver>`；代理 = feed Makefile 的 `PKG_VERSION-rPKG_RELEASE`。
+收集产物时再用编译出的 `*.manifest`（`kernel - …` / `<包> - …`）交叉核对，不一致会告警。
+
 > `daed` 与 `dae` 共用 `luci-app-daede` 这个 LuCI 前端，后端由 workflow 里的
 > choice 指定（默认 daed）。选 `dae` 时会显式把 daed 后端关掉，两者不会同时装。
 > `dae` / `daed` / `honk` 都要内核 BTF，构建前会自动编 `tools/dwarves` 拿 pahole。

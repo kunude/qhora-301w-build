@@ -696,6 +696,100 @@ jobs:
           [[ "$bad" -eq 0 ]] || { echo "::error::共 $bad 项没通过"; exit 1; }
           echo "--- 生效的 target / device ---"
           grep -E "^CONFIG_TARGET_(${QH_TARGET}|DEVICE_|MULTI_PROFILE)" .config
+      # ── 版本标识：内核 + 代理 ────────────────────────────────
+      # 现场读源码树，不写死：内核 6.18(.60) + 代理 PKG_VERSION-rN，
+      # 写进 CI 摘要、产物文件名、固件 /etc/qh-version（banner 尾部也加一行）。
+      - name: 记录固件版本（内核 + 代理）
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          kp=$(sed -n 's/^KERNEL_PATCHVER:=//p' "target/linux/$QH_TARGET/Makefile" | head -1)
+          [[ -n "$kp" ]] || { echo "::error::读不到 $QH_TARGET 的 KERNEL_PATCHVER"; exit 1; }
+          kfile="target/linux/generic/kernel-$kp"
+          [[ -f "$kfile" ]] || { echo "::error::$kfile 不存在，无法拼内核版本"; exit 1; }
+          kv=$(sed -n "s/^LINUX_VERSION-${kp}[[:space:]]*=[[:space:]]*//p" "$kfile" | head -1)
+          kernel_ver="${kp}${kv}"
+
+          pkg_ver() {
+            local pkg="$1" mf v r
+            mf=$(find feeds -maxdepth 4 -path "*/$pkg/Makefile" -print -quit 2>/dev/null || true)
+            [[ -n "$mf" ]] || return 1
+            v=$(sed -n 's/^PKG_VERSION:=//p' "$mf" | head -1)
+            [[ -n "$v" ]] || return 1
+            r=$(sed -n 's/^PKG_RELEASE:=//p' "$mf" | head -1)
+            if [[ -n "$r" ]]; then printf '%s-r%s' "$v" "$r"; else printf '%s' "$v"; fi
+          }
+          proxy_pkg=""
+          case "$PROXY_STACK" in
+            none)          ;;
+            openclash)     proxy_pkg="luci-app-openclash" ;;
+            passwall)      proxy_pkg="luci-app-passwall" ;;
+            passwall2)     proxy_pkg="luci-app-passwall2" ;;
+            ssr-plus)      proxy_pkg="luci-app-ssr-plus" ;;
+            homeproxy)     proxy_pkg="luci-app-homeproxy" ;;
+            daed)          proxy_pkg="daed" ;;
+            dae)           proxy_pkg="dae" ;;
+            honk)          proxy_pkg="honk" ;;
+            nikki)         proxy_pkg="luci-app-nikki" ;;
+          esac
+          proxy_ver=""
+          if [[ -n "$proxy_pkg" ]]; then
+            proxy_ver=$(pkg_ver "$proxy_pkg" || true)
+            [[ -n "$proxy_ver" ]] || echo "::warning::读不到 $proxy_pkg 的 PKG_VERSION，版本标识留空"
+          fi
+
+          mkdir -p files/etc
+          {
+            echo "# 由 GitHub Actions 构建时生成，字段现场从源码树读取"
+            echo "kernel=$kernel_ver"
+            echo "proxy_stack=$PROXY_STACK"
+            echo "proxy_pkg=$proxy_pkg"
+            echo "proxy_version=${proxy_ver:--}"
+            echo "source=$REPO@$REF"
+            echo "commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+            echo "ddns=$DDNS"
+            echo "lan_ip=$LAN_IP/24"
+            echo "built_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "run_number=${GITHUB_RUN_NUMBER:-local}"
+          } > files/etc/qh-version
+
+          bsrc="package/base-files/files/etc/banner"
+          if [[ -f "$bsrc" ]]; then
+            cp "$bsrc" files/etc/banner
+            {
+              echo
+              echo "  Firmware : kernel $kernel_ver | $PROXY_STACK ${proxy_ver:--}"
+              echo "  Source   : $REPO@$REF  build #${GITHUB_RUN_NUMBER:-local}"
+              echo "  Version  : cat /etc/qh-version"
+              echo
+            } >> files/etc/banner
+          else
+            echo "::warning::找不到 $bsrc，跳过 banner 版本提示"
+          fi
+
+          tag="${PROXY_STACK}-${kernel_ver}"
+          [[ -n "$proxy_ver" ]] && tag="${tag}-${proxy_ver}"
+          tag=$(printf '%s' "$tag" | tr -c '[:alnum:]._-' '-')
+          {
+            echo "FW_KERNEL_VER=$kernel_ver"
+            echo "FW_PROXY_PKG=$proxy_pkg"
+            echo "FW_PROXY_VER=$proxy_ver"
+            echo "FW_TAG=$tag"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo
+            echo "## 固件版本"
+            echo
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 内核 | \`$kernel_ver\` |"
+            echo "| 代理 | \`$PROXY_STACK\`${proxy_pkg:+ → \`$proxy_pkg $proxy_ver\`} |"
+            echo "| 源码 | \`$REPO@$REF\` @ \`$(git rev-parse --short HEAD 2>/dev/null || echo unknown)\` |"
+            echo "| 构建 | #${GITHUB_RUN_NUMBER:-local} $(date -u '+%Y-%m-%d %H:%M UTC') |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "版本：kernel $kernel_ver | $PROXY_STACK $proxy_ver"
+          cat files/etc/qh-version
       - name: 下载源码包
         working-directory: openwrt
         run: |
@@ -790,11 +884,32 @@ jobs:
           [[ -n "$img" ]] || { echo "::error::没找到 squashfs 镜像"; exit 1; }
           echo "主镜像：$img（$(du -h "$img" | cut -f1)）"
           echo "IMG=$img" >> "$GITHUB_OUTPUT"
+          mf=$(find "$out" -maxdepth 1 -name '*.manifest' -print -quit 2>/dev/null || true)
+          manifest_ver=""
+          if [[ -n "$mf" ]]; then
+            kernel_in_mf=$(sed -n 's/^kernel - //p' "$mf" | head -1)
+            proxy_in_mf=""
+            [[ -n "${FW_PROXY_PKG:-}" ]] && proxy_in_mf=$(sed -n "s/^${FW_PROXY_PKG} - //p" "$mf" | head -1)
+            echo "manifest 内核：$kernel_in_mf"
+            echo "manifest 代理：$FW_PROXY_PKG $proxy_in_mf"
+            if [[ -n "$kernel_in_mf" && "$kernel_in_mf" != "$FW_KERNEL_VER"* ]]; then
+              echo "::warning::manifest 内核 $kernel_in_mf 与记录的 $FW_KERNEL_VER 不一致"
+            fi
+            if [[ -n "$FW_PROXY_PKG" && -n "$proxy_in_mf" \
+                  && "$proxy_in_mf" != "$FW_PROXY_VER" && "$proxy_in_mf" != "${FW_PROXY_VER%-r*}"* ]]; then
+              echo "::warning::manifest 代理 $proxy_in_mf 与记录的 $FW_PROXY_VER 不一致"
+            fi
+            manifest_ver="kernel ${kernel_in_mf:-?} | ${FW_PROXY_PKG:-none} ${proxy_in_mf:-?}"
+          else
+            echo "::warning::没找到 *.manifest，无法交叉核对版本"
+          fi
           {
             echo
             echo "## 产物"
             echo
             echo "- 镜像：\`$(basename "$img")\`（$(du -h "$img" | cut -f1)）"
+            echo "- 版本：\`$manifest_ver\`"
+            echo "- 版本详情：固件内 \`/etc/qh-version\`（\`cat /etc/qh-version\`）"
             if ls "$out"/*.manifest >/dev/null 2>&1; then
               echo "- rootfs 包数：\`$(cat "$out"/*.manifest | wc -l) 行\`"
             fi
@@ -804,6 +919,6 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v7
         with:
-          name: firmware-${{ env.PROXY_STACK }}-${{ github.run_number }}
+          name: firmware-${{ env.FW_TAG }}-${{ github.run_number }}
           path: openwrt/bin/targets/qualcommax/ipq807x
           if-no-files-found: error
