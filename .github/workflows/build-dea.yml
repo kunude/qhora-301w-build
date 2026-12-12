@@ -106,11 +106,15 @@ env:
   #   ddns     → ddns-scripts + luci-app-ddns + ddns-scripts-aliyun（脚本版，<1M）
   #   ddns-go  → ddns-go + luci-app-ddns-go（Go 版，单个二进制 11M）
   # curl 两种方案都要（aliyun 插件 DEPENDS +curl，honk 探活也要），放公共列。
+  # MaoFan 主题四件套：theme / app / data / stun 都在独立仓库的 packages/ 下，
+  # 在「接入 MaoFan 主题」步骤 clone 后平铺到源码树 package/，随 feeds install -a
+  # 建软链、defconfig 认到 CONFIG_PACKAGE 符号。四者恒定编入（与代理栈无关）。
   PKGS_BUILTIN: >-
     luci curl msd_lite luci-app-msd_lite
     wireguard-tools kmod-wireguard luci-proto-wireguard qrencode
     luci-app-statistics collectd-mod-thermal
     luci-app-device-gateway flock
+    luci-theme-maofan luci-app-maofan maofan-data maofan-stun
   # 只有 immortalwrt 有的包（package/emortal/autocore）：CPU 负载 / 温度那套状态页。
   # 别的仓库没这个目录，硬塞进 PKGS_BUILTIN 会让自检直接报缺包，所以单独一列，
   # 按 REPO 决定加不加。
@@ -254,6 +258,32 @@ jobs:
           grep -E '^(PKG_VERSION|LUCI_PKGARCH|LUCI_DEPENDS)' package/luci-app-device-gateway/Makefile
           echo "插件接入完成：package/luci-app-device-gateway"
 
+      - name: 接入 MaoFan 主题四件套
+        # 仓库是 packages/<pkg>/Makefile 布局（4 个独立包，非 feed 根布局），
+        # 要把 packages/ 下每个子目录平铺到源码树 package/ 下，feeds install -a
+        # 才会建软链、defconfig 才认到 CONFIG_PACKAGE 符号。固定 commit 保证可复现。
+        # 依赖：theme→luci-base，app→maofan-data，data→ucode/rpcd，stun 独立。
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          repo=https://github.com/huladabang/luci-theme-maofan.git
+          commit=938b93a515b83aab98c50393a21174984af80de6
+          tmp="$(mktemp -d)"
+          git clone "$repo" "$tmp/src"
+          git -C "$tmp/src" checkout -q "$commit" \
+            || { echo "::error::MaoFan 无法固定到 $commit"; exit 1; }
+          echo "MaoFan commit：$(git -C "$tmp/src" rev-parse HEAD)"
+          for pkg in luci-theme-maofan luci-app-maofan maofan-data maofan-stun; do
+            [[ -f "$tmp/src/packages/$pkg/Makefile" ]] \
+              || { echo "::error::MaoFan 缺包 $pkg（packages/$pkg/Makefile 不存在）"; exit 1; }
+            rm -rf "package/$pkg"
+            cp -a "$tmp/src/packages/$pkg" "package/$pkg"
+            printf '  %-20s ' "$pkg"
+            grep -E '^PKG_VERSION' "package/$pkg/Makefile" | head -1
+          done
+          rm -rf "$tmp"
+          echo "MaoFan 四件套接入完成"
+
       - name: 记录基线并确认设备存在
         working-directory: openwrt
         run: |
@@ -313,6 +343,28 @@ jobs:
           chmod +x "$g"
           echo "--- 生成的 $g ---"
           cat "$g"
+          # MaoFan 主题：包内的 30-luci-theme-maofan 只注册主题、不激活
+          # （原文 "Activation is explicit, preserving the current choice"），
+          # 所以这里用更晚执行的 31- 显式设为默认主题；同时把它默认的
+          # update_check=1 关成 0（浏览器端不再每 24h 自动联网查更新）。
+          # 两个动作都在开机首启的 uci-defaults 里，刷机即生效、用户仍可在界面改回。
+          m=openwrt/files/etc/uci-defaults/31-luci-maofan
+          cat > "$m" <<'EOF'
+          #!/bin/sh
+          # 构建时生成（build-dea.yml）：激活 MaoFan 为默认主题 + 关闭自动更新检查。
+          if [ -d /www/luci-static/maofan ]; then
+          	uci -q set luci.main.mediaurlbase='/luci-static/maofan'
+          	uci -q commit luci
+          fi
+          if uci -q get maofan.main >/dev/null 2>&1; then
+          	uci -q set maofan.main.update_check='0'
+          	uci -q commit maofan
+          fi
+          exit 0
+          EOF
+          chmod +x "$m"
+          echo "--- 生成的 $m ---"
+          cat "$m"
           # ddns-go 官方版读 /etc/ddns-go/config.yaml；从 kenzo 版固件保留设置刷过来
           # 时账号密钥域名在旧文件 ddns-go-config.yaml 里，首次开机改名过来。
           # 只在选 ddns-go 时生成（ddns 脚本版用 UCI，没有这个 YAML）。
@@ -675,11 +727,22 @@ jobs:
             grep -q "^CONFIG_KERNEL_DEBUG_INFO_BTF=y" .config \
               || { echo "::error::honk 需要内核 BTF，但 CONFIG_KERNEL_DEBUG_INFO_BTF 不是 y"; bad=$((bad + 1)); }
           fi
-          # 全局守卫：本构建没有任何代理栈需要 xray-core / 3proxy。它们一旦出现，
-          # 就是 kenzok8/small 里 ssr-plus 那组顶层 choice 默认值没被压住（见生成
-          # .config 那步的注释），会白白把镜像撑大、还带来没配过的安全面。选 none
-          # 时没接 small feed，这两个符号本就不该存在。
+          # 全局守卫：xray-core / 3proxy 突然出现，通常是 kenzok8/small 里
+          # ssr-plus 那组顶层 choice 默认值没被压住（见生成 .config 那步的注释）。
+          #
+          # ⚠️ 但 xray-core 不能一刀切拦：passwall / passwall2 明确需要它 ——
+          #   passwall v1 的 luci-app-passwall_INCLUDE_Xray 在 aarch64 默认 y、
+          #   select xray-core（v1 核心按节点选，社区绝大多数配置是 Xray 节点）；
+          #   passwall2 的 Basic_Core 默认也含 Xray。实测 2026-12-12 run#48935957857
+          #   选 passwall 时就在这一步被误杀（注解：xray-core 被 ssr-plus 默认 select），
+          #   4 分钟死在 defconfig 核对，根本没进编译。
+          #   所以只有「非 passwall / passwall2 的栈」出现 xray-core 才判为泄漏。
+          # 3proxy 任何栈都不需要，恒拦。
           for stray in xray-core 3proxy; do
+            if [[ "$stray" == "xray-core" && ( "$PROXY_STACK" == "passwall" || "$PROXY_STACK" == "passwall2" ) ]]; then
+              echo "OK  xray-core（$PROXY_STACK 的核心明确需要，放行）"
+              continue
+            fi
             if grep -q "^CONFIG_PACKAGE_${stray}=y" .config; then
               echo "::error::$stray 被 ssr-plus 的全局 choice 默认 select 进来了，需在生成 .config 时压住那一组 choice"
               bad=$((bad + 1))
