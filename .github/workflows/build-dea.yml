@@ -261,18 +261,22 @@ jobs:
       - name: 接入 MaoFan 主题四件套
         # 仓库是 packages/<pkg>/Makefile 布局（4 个独立包，非 feed 根布局），
         # 要把 packages/ 下每个子目录平铺到源码树 package/ 下，feeds install -a
-        # 才会建软链、defconfig 才认到 CONFIG_PACKAGE 符号。固定 commit 保证可复现。
+        # 才会建软链、defconfig 才认到 CONFIG_PACKAGE 符号。
+        # 跟踪 main 分支：上游更新随下次构建自动生效。代价是上游改动可能让构建
+        # 失败，失败时看 summary 里记录的 commit，临时把 branch 换成该 hash 可回退。
         # 依赖：theme→luci-base，app→maofan-data，data→ucode/rpcd，stun 独立。
         working-directory: openwrt
         run: |
           set -euo pipefail
           repo=https://github.com/huladabang/luci-theme-maofan.git
-          commit=938b93a515b83aab98c50393a21174984af80de6
+          branch=main
           tmp="$(mktemp -d)"
-          git clone "$repo" "$tmp/src"
-          git -C "$tmp/src" checkout -q "$commit" \
-            || { echo "::error::MaoFan 无法固定到 $commit"; exit 1; }
-          echo "MaoFan commit：$(git -C "$tmp/src" rev-parse HEAD)"
+          git clone --depth 1 --branch "$branch" "$repo" "$tmp/src" \
+            || { echo "::error::MaoFan 无法克隆 $repo@$branch"; exit 1; }
+          echo "MaoFan $branch commit：$(git -C "$tmp/src" log -1 --format='%H %ci %s')"
+          {
+            echo "- MaoFan 主题：\`$branch\` @ \`$(git -C "$tmp/src" rev-parse HEAD)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
           for pkg in luci-theme-maofan luci-app-maofan maofan-data maofan-stun; do
             [[ -f "$tmp/src/packages/$pkg/Makefile" ]] \
               || { echo "::error::MaoFan 缺包 $pkg（packages/$pkg/Makefile 不存在）"; exit 1; }
