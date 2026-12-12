@@ -558,6 +558,16 @@ jobs:
         working-directory: openwrt
         run: |
           set -euo pipefail
+          # 官方 snapshots 服务器只为官方 feed 生成 packages.adb；workflow 自己接进来的
+          # kenzo/small 与源码树自带的 video 在官方服务器上没有目录，apk update 必报 404。
+          # 这些 feed 里的包已在编译时内置，运行时不需要在线源。在 feeds.mk 生成
+          # distfeeds.list 时 filter-out 掉这三个名字：不碰包选择和编译，只去掉断链源。
+          fmk=include/feeds.mk
+          [[ -f "$fmk" ]] || { echo "::error::$fmk 不存在，无法剔除第三方源"; exit 1; }
+          sed -i 's|$(foreach feed,$(FEEDS_AVAILABLE),|$(foreach feed,$(filter-out kenzo small video,$(FEEDS_AVAILABLE)),|' "$fmk"
+          n=$(grep -cF 'filter-out kenzo small video' "$fmk" || true)
+          [[ "$n" -eq 2 ]] || { echo "::error::feeds.mk 源列表替换数=$n（期望 2）"; exit 1; }
+          echo "feeds.mk: 已从 apk/opkg 源列表排除 kenzo small video（$n 处）"
           {
             echo "CONFIG_TARGET_${QH_TARGET}=y"
             echo "CONFIG_TARGET_${QH_TARGET}_${QH_SUBTARGET}=y"
