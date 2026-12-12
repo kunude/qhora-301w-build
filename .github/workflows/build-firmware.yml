@@ -376,6 +376,18 @@ jobs:
 
           ./scripts/feeds update -a
 
+          # shadowsocksr-libev 2.5.12 的 check.c 用 K&R 空参数声明信号处理器：
+          #   static void alarm_func() {}  +  signal(SIGALRM, alarm_func)  # 期望 void (*)(int)
+          # GCC 14+ 把 -Wincompatible-pointer-types 升为 error，此包又带 -Werror，
+          # 于是 ss-check 必挂（passwall / ssr-plus 栈都会拉到它）。补成正确签名即可。
+          ssr_check="feeds/small/shadowsocksr-libev/src/server/check.c"
+          if [[ -f "$ssr_check" ]]; then
+            sed -i 's/static void alarm_func()/static void alarm_func(int sig)/' "$ssr_check"
+            grep -q 'static void alarm_func(int sig)' "$ssr_check" \
+              || { echo "::error::shadowsocksr-libev alarm_func 补丁未生效"; exit 1; }
+            echo "shadowsocksr-libev: alarm_func 签名已修正（GCC 15 兼容）"
+          fi
+
           # dae 的 Build/Prepare 会 test -s ../ci/patches/dae-core/0001-keep-protocol-wrappers-in-tcp-relay.patch
           # 并 PatchDir 那个目录，但 small 仓库漏带了这个文件（整个 ci/ 目录都没有），
           # 任何 dae 构建都在 .prepared 阶段挂掉。
@@ -917,7 +929,7 @@ jobs:
           # 末尾全是后来编译成功的包（如 iptables）。所以按两类信号分别抓：
           #   1) 关键词行：patch/go/下载/解压/OOM 等真正错误；
           #   2) 每个 "failed to build" 前 120 行上下文——根因通常就在它紧上方。
-          grep -nE '(Patch failed|hunk .*FAILED|patch does not apply|can.t find file to patch|saving rejects to file|ERROR: .* failed to build|\*\*\* \[.*\] Error|No space left on device|Killed|fatal error:|No rule to make target|Error [0-9]+$|undefined:|cannot find package|cannot find module|go: (error|download|mod|building|finding)|not found|\.rej|apply_patch|make.*: \*\*\*)' "$log" \
+          grep -nE '(Patch failed|hunk .*FAILED|patch does not apply|can.t find file to patch|saving rejects to file|ERROR: .* failed to build|\*\*\* \[.*\] Error|No space left on device|Killed|fatal error:|No rule to make target|Error [0-9]+$|undefined:|incompatible pointer type|cannot find package|cannot find module|go: (error|building|cannot find)|not found|\.rej|apply_patch|make.*: \*\*\*)' "$log" \
             | tail -40 | while IFS= read -r line; do echo "::error::$line"; done || true
 
           echo "--- 失败包上下文（每个 failed to build 前 120 行）---"
