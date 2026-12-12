@@ -243,17 +243,19 @@ jobs:
       - name: 接入 luci-app-device-gateway 插件
         # 独立单包仓库（Makefile 在根目录，不是 feed 布局），只能 clone 到源码树
         # package/ 下，让 feeds install -a 建立软链、defconfig 认到 CONFIG_PACKAGE 符号。
-        # 固定到具体 commit，避免上游改动导致构建不可复现。
+        # 跟踪 main 分支，随上游更新；实际 commit 写进 summary 便于追溯/回退。
         working-directory: openwrt
         run: |
           set -euo pipefail
           repo=https://github.com/huladabang/luci-app-device-gateway.git
-          commit=c593d0d4407dfa4505bf055afa01082ce1af682c
+          branch=main
           rm -rf package/luci-app-device-gateway
-          git clone "$repo" package/luci-app-device-gateway
-          git -C package/luci-app-device-gateway checkout -q "$commit" \
-            || { echo "::error::插件无法固定到 $commit"; exit 1; }
-          echo "插件 commit：$(git -C package/luci-app-device-gateway rev-parse HEAD)"
+          git clone --depth 1 --branch "$branch" "$repo" package/luci-app-device-gateway \
+            || { echo "::error::插件无法克隆 $repo@$branch"; exit 1; }
+          echo "插件 $branch commit：$(git -C package/luci-app-device-gateway log -1 --format='%H %ci %s')"
+          {
+            echo "- device-gateway 插件：\`$branch\` @ \`$(git -C package/luci-app-device-gateway rev-parse HEAD)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
           echo "--- 插件 Makefile 关键行 ---"
           grep -E '^(PKG_VERSION|LUCI_PKGARCH|LUCI_DEPENDS)' package/luci-app-device-gateway/Makefile
           echo "插件接入完成：package/luci-app-device-gateway"
